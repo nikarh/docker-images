@@ -4,7 +4,7 @@
 ![GitHub Repo stars](https://img.shields.io/github/stars/nikarh/docker-images)
 
 This repository contains a collection of Dockerfiles I use mostly for my home server.
-All images are built and pushed to the docker hub on push to main and every Sunday without any caching to make sure that they always have the latest Alpine and dependencies.
+All images are built and pushed to Docker Hub on every push to main and every Sunday, without any caching, so they always pick up the latest version of their base image (Alpine, Debian-based Python, rclone or an upstream image) and of their dependencies.
 
 Images are built for linux/amd64, linux/arm64 and linux/arm/v7 unless their directory has a `.platforms` file that
 lists fewer. Each image below lists the platforms it is built for.
