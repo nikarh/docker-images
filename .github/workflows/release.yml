@@ -33,6 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - dockerfile-matrix
+    permissions:
+      contents: read
+      id-token: write # Sigstore certificate for the attestations
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -68,11 +72,74 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
         with:
           platforms: ${{ steps.envs.outputs.platforms }}
           context: ${{ matrix.context }}
           tags: ${{ steps.meta.outputs.tags }}
           push: true
+          # SBOM and provenance attestations in the image index. No build args or secrets
+          # are passed, so mode=max records only the Dockerfile and its default ARG values.
+          sbom: true
+          provenance: mode=max
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        id: syft
+      # An SBOM describes one platform: scan each pushed platform image for the GitHub attestations
+      - name: Scan the pushed image
+        id: sbom
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+          IMAGE: docker.io/${{ steps.envs.outputs.imagename }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORMS: ${{ steps.envs.outputs.platforms }}
+        run: |
+          for platform in ${PLATFORMS//,/ }; do
+            case "$platform" in
+              linux/amd64 | linux/arm64 | linux/arm/v7) ;;
+              *) echo "::error::no SBOM attestation step for $platform"; exit 1 ;;
+            esac
+            name=${platform#linux/}
+            name=${name//\//}
+            "$SYFT" scan -q --platform "$platform" "registry:$IMAGE@$DIGEST" \
+              -o "spdx-json=$RUNNER_TEMP/sbom-$name.spdx.json"
+            echo "$name=true" >> "$GITHUB_OUTPUT"
+          done
+      - name: Attest the provenance of the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: docker.io/${{ steps.envs.outputs.imagename }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the image (amd64)
+        if: steps.sbom.outputs.amd64 == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: docker.io/${{ steps.envs.outputs.imagename }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom-amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the image (arm64)
+        if: steps.sbom.outputs.arm64 == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: docker.io/${{ steps.envs.outputs.imagename }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the image (arm/v7)
+        if: steps.sbom.outputs.armv7 == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: docker.io/${{ steps.envs.outputs.imagename }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom-armv7.spdx.json
+          push-to-registry: true
+          create-storage-record: false
       - name: Docker Hub Description
         uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:
