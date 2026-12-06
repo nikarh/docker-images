@@ -12,6 +12,7 @@ ARG BAZARR_VERSION=2.7.2-dev.03127a8
 # the commit's date, so a rebuild of the same commit gets the same stamp
 ARG BUILD_DATE=2026-11-19T15:48:16Z
 ARG ALASS_CLI_VERSION=2.0.0
+ARG CARGO_AUDITABLE_VERSION=0.7.8
 
 # =============================================================================
 # Source, with the submodules (translator, binaries, provider catalog)
@@ -63,6 +64,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # =============================================================================
 FROM rust:1.95-slim-trixie AS alass-builder
 ARG ALASS_CLI_VERSION
+ARG CARGO_AUDITABLE_VERSION
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -72,7 +74,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cargo install alass-cli --version "${ALASS_CLI_VERSION}" --locked
+    cargo install cargo-auditable --version "${CARGO_AUDITABLE_VERSION}" --locked
+
+# cargo-auditable embeds the crate dependency list in the binary, so SBOM scanners
+# and `cargo audit bin` see what alass-cli is built from
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo auditable install alass-cli --version "${ALASS_CLI_VERSION}" --locked
 
 # =============================================================================
 # Provider catalog snapshot, pinned and verified by docker/catalog-pin.lock.json
