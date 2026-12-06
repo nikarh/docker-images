@@ -6,23 +6,20 @@
 This repository contains a collection of Dockerfiles I use mostly for my home server.
 All images are built and pushed to the docker hub on push to main and every Sunday without any caching to make sure that they always have the latest Alpine and dependencies.
 
-Images target the following platforms:
-
-- linux/amd64
-- linux/arm64
-- linux/arm/v7
+Images are built for linux/amd64, linux/arm64 and linux/arm/v7 unless their directory has a `.platforms` file that
+lists fewer. Each image below lists the platforms it is built for.
 
 ## Images
 
-- [nikarh/fileserver-imapsync](fileserver-imapsync/README.md)
-- [nikarh/fileserver-libreddit](fileserver-libreddit/README.md)
-- [nikarh/fileserver-rclone](fileserver-rclone/README.md)
-- [nikarh/fileserver-samba](fileserver-samba/README.md)
-- [nikarh/mediafire-bulk-downloader](mediafire-bulk-downloader/README.md)
-- [nikarh/a9-cam-reverse](a9-cam-reverse/README.md)
-- [nikarh/beets-flask](beets-flask/README.md)
-- [nikarh/ha_bambu_lab_p1_spaghetti_detection_standalone](ha_bambu_lab_p1_spaghetti_detection_standalone/README.md)
-- [nikarh/bazarr-plus](bazarr-plus/README.md)
+- [nikarh/a9-cam-reverse](a9-cam-reverse/README.md): linux/amd64, linux/arm64, linux/arm/v7
+- [nikarh/bazarr-plus](bazarr-plus/README.md): linux/amd64
+- [nikarh/beets](beets/README.md): linux/amd64
+- [nikarh/beets-flask](beets-flask/README.md): linux/amd64
+- [nikarh/fileserver-imapsync](fileserver-imapsync/README.md): linux/amd64, linux/arm64, linux/arm/v7
+- [nikarh/fileserver-rclone](fileserver-rclone/README.md): linux/amd64, linux/arm64, linux/arm/v7
+- [nikarh/fileserver-samba](fileserver-samba/README.md): linux/amd64, linux/arm64, linux/arm/v7
+- [nikarh/ha_bambu_lab_p1_spaghetti_detection_standalone](ha_bambu_lab_p1_spaghetti_detection_standalone/README.md): linux/amd64
+- [nikarh/mediafire-bulk-downloader](mediafire-bulk-downloader/README.md): linux/amd64, linux/arm64, linux/arm/v7
 
 ## Verifying
 
