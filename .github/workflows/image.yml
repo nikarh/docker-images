@@ -1,0 +1,248 @@
+name: Image
+
+# Builds one image (a directory with a Dockerfile) and, when `publish` is set, pushes it to Docker Hub as
+# nikarh/<directory>:latest and attests it. Called by release.yml for each image.
+#
+# Each job holds one thing at most, so that what a build runs (the Dockerfile's commands, base images, syft) never
+# meets a credential, and the credentials never meet each other:
+#
+# - build: no secrets and a read-only token. Builds every platform of the image as an OCI archive with BuildKit's SBOM
+#   and provenance attestations, and an SPDX SBOM of each platform (syft).
+# - push: the Docker Hub credentials (environment `release`), running only skopeo and curl (the runner's): pushes the
+#   archive as it is (same digest) and updates the repository's description on Docker Hub from the image's README.
+# - attest: GitHub's OIDC token, running only actions/attest: a signed provenance attestation of the image and an
+#   SBOM attestation of each platform. They are stored on GitHub, not pushed to Docker Hub (which would need the
+#   password here too); `gh attestation verify oci://docker.io/nikarh/<image>:latest -R nikarh/docker-images` finds
+#   them by the image's digest.
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        description: The image's directory, e.g. ./beets
+        type: string
+        required: true
+      publish:
+        description: Push and attest the image, not only build it
+        type: boolean
+        default: false
+    secrets:
+      # Read only by the push job. Not required: once they live in the `release` environment, the push job reads them
+      # from there.
+      DOCKER_USERNAME:
+        required: false
+      DOCKER_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.envs.outputs.name }}
+      image: ${{ steps.envs.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+      platforms: ${{ steps.build.outputs.platforms }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: syft
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Image name and platforms
+        id: envs
+        env:
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          set -euo pipefail
+          name=$(basename "$CONTEXT")
+          [[ $name =~ ^[a-z0-9][a-z0-9_.-]*$ ]]
+          {
+            echo "name=$name"
+            echo "image=docker.io/nikarh/$name"
+            echo "platforms=$(cat "$CONTEXT/.platforms" 2>/dev/null || echo linux/amd64,linux/arm64,linux/arm/v7)"
+          } >> "$GITHUB_OUTPUT"
+      # Ubuntu's emulators, registered with the fix-binary flag so that they run inside the build's containers.
+      - name: Emulators for the other platforms
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-user-static
+          grep -H flags /proc/sys/fs/binfmt_misc/qemu-{aarch64,arm}
+      - name: Build
+        id: build
+        env:
+          CONTEXT: ${{ inputs.context }}
+          NAME: ${{ steps.envs.outputs.name }}
+          IMAGE: ${{ steps.envs.outputs.image }}
+          PLATFORMS: ${{ steps.envs.outputs.platforms }}
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/image"
+          mkdir -p "$out"
+          for platform in ${PLATFORMS//,/ }; do
+            case "$platform" in
+              linux/amd64 | linux/arm64 | linux/arm/v7) ;;
+              *) echo "::error::no SBOM attestation step for $platform"; exit 1 ;;
+            esac
+          done
+          docker buildx create --use --driver docker-container > /dev/null
+          # With BuildKit's attestations of each platform: an SBOM and SLSA provenance. No build arguments or secrets
+          # are passed, so its max mode records only the Dockerfile, its default ARG values and the labels below.
+          docker buildx build --sbom=true \
+            --provenance "mode=max,builder-id=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --platform "$PLATFORMS" \
+            --label "org.opencontainers.image.title=$NAME" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.url=https://github.com/$GITHUB_REPOSITORY/tree/main/$NAME" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --output "type=oci,dest=$out/image.tar" "$CONTEXT"
+          # The index of all platforms: what is pushed, under the same digest (push checks it).
+          digest=$(tar -xOf "$out/image.tar" index.json | jq -r '.manifests[0].digest')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$digest" > "$out/digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          # An SBOM of each platform, for the signed attestations (attest).
+          mkdir -p "$RUNNER_TEMP/sbom"
+          names=()
+          for platform in ${PLATFORMS//,/ }; do
+            short=${platform#linux/}
+            short=${short//\//}
+            syft scan -q --platform "$platform" "oci-archive:$out/image.tar" \
+              --source-name "$IMAGE" --source-version "latest-$short" \
+              -o "spdx-json=$RUNNER_TEMP/sbom/sbom-$short.spdx.json"
+            names+=("$short")
+          done
+          echo "platforms=${names[*]}" >> "$GITHUB_OUTPUT"
+          ls -l "$out" "$RUNNER_TEMP/sbom"
+          df -h / "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oci-${{ steps.envs.outputs.name }}
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          retention-days: 1
+          # The layers are compressed already.
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ steps.envs.outputs.name }}
+          path: ${{ runner.temp }}/sbom
+          if-no-files-found: error
+          retention-days: 1
+
+  # Pushes the OCI archive as it is (same digest, BuildKit's attestations included), and the README as the description
+  # of the repository on Docker Hub.
+  push:
+    name: Push
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oci-${{ needs.build.outputs.name }}
+          path: image
+      - name: Push
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ $IMAGE =~ ^docker\.io/nikarh/[a-z0-9][a-z0-9_.-]*$ ]]
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ && $(cat image/digest) == "$DIGEST" ]]
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/auth.json"
+          skopeo login -u "$DOCKER_USERNAME" --password-stdin docker.io <<<"$DOCKER_PASSWORD"
+          skopeo copy -q --all --preserve-digests oci-archive:image/image.tar "docker://$IMAGE:latest"
+          pushed=$(skopeo inspect --raw "docker://$IMAGE:latest" | sha256sum | cut -d' ' -f1)
+          if [[ "sha256:$pushed" != "$DIGEST" ]]; then
+            echo "::error::$IMAGE:latest is sha256:$pushed, not the built $DIGEST"
+            exit 1
+          fi
+          skopeo logout docker.io
+          echo "Pushed \`$IMAGE:latest\`, digest \`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+      - name: Docker Hub description
+        env:
+          CONTEXT: ${{ inputs.context }}
+          NAME: ${{ needs.build.outputs.name }}
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          readme="src/$CONTEXT/README.md"
+          token=$(jq -n '{identifier: env.DOCKER_USERNAME, secret: env.DOCKER_PASSWORD}' \
+            | curl -fsS --json @- https://hub.docker.com/v2/auth/token | jq -r .access_token)
+          echo "::add-mask::$token"
+          jq -n --rawfile d "$readme" '{full_description: $d}' \
+            | curl -fsS -o /dev/null -X PATCH --json @- -H @<(printf 'Authorization: Bearer %s\n' "$token") \
+              "https://hub.docker.com/v2/repositories/nikarh/$NAME"
+
+  # Signed with GitHub's Sigstore identity of this workflow: `gh attestation verify` checks the image was built here.
+  attest:
+    name: Attest
+    needs: [build, push]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-${{ needs.build.outputs.name }}
+          path: sbom
+      - name: Attest the provenance of the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image }}
+          subject-digest: ${{ needs.build.outputs.digest }}
+          push-to-registry: false
+          # Storage records are for repositories of organizations only.
+          create-storage-record: false
+      - name: Attest the SBOM of the image (amd64)
+        if: contains(needs.build.outputs.platforms, 'amd64')
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image }}
+          subject-digest: ${{ needs.build.outputs.digest }}
+          sbom-path: sbom/sbom-amd64.spdx.json
+          push-to-registry: false
+          create-storage-record: false
+      - name: Attest the SBOM of the image (arm64)
+        if: contains(needs.build.outputs.platforms, 'arm64')
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image }}
+          subject-digest: ${{ needs.build.outputs.digest }}
+          sbom-path: sbom/sbom-arm64.spdx.json
+          push-to-registry: false
+          create-storage-record: false
+      - name: Attest the SBOM of the image (arm/v7)
+        if: contains(needs.build.outputs.platforms, 'armv7')
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image }}
+          subject-digest: ${{ needs.build.outputs.digest }}
+          sbom-path: sbom/sbom-armv7.spdx.json
+          push-to-registry: false
+          create-storage-record: false
