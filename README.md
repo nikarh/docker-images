@@ -5,6 +5,14 @@
 
 This repository contains a collection of Dockerfiles I use mostly for my home server.
 All images are built and pushed to Docker Hub on every push to main and every Sunday, without any caching, so they always pick up the latest version of their base image (Alpine, Debian-based Python, rclone or an upstream image) and of their dependencies.
+Pull requests build them without pushing.
+
+Each image is built in a job with no credentials, as an OCI archive with its SBOM and provenance. A job holding only
+the Docker Hub credentials pushes that archive as it is (the digest is checked) and updates the image's description on
+Docker Hub from its README; a job holding only GitHub's OIDC token signs the attestations
+([`.github/workflows/image.yml`](.github/workflows/image.yml)). The workflows use GitHub's own actions and
+`jdx/mise-action` only, pinned to commits (`.github/allowed-actions.txt`, checked by `scripts/check-actions.sh`);
+`mise run ci` runs that check and actionlint.
 
 Images are built for linux/amd64, linux/arm64 and linux/arm/v7 unless their directory has a `.platforms` file that
 lists fewer. Each image below lists the platforms it is built for.
@@ -24,7 +32,7 @@ lists fewer. Each image below lists the platforms it is built for.
 ## Verifying
 
 Each image on Docker Hub has signed GitHub attestations of where it was built (provenance) and of what it contains (an
-SPDX SBOM for each platform):
+SPDX SBOM for each platform), stored on GitHub and found by the image's digest:
 
 ```sh
 gh attestation verify oci://docker.io/nikarh/<image>:latest --repo nikarh/docker-images
