@@ -1,0 +1,11 @@
+# Tools for the workflows and their checks, at pinned versions (mise verifies the release binaries' checksums).
+[tools]
+# The SBOM (SPDX) of each platform of each image.
+syft = "1.57.2"
+# The workflows' checks.
+"aqua:rhysd/actionlint" = "1.7.12"
+shellcheck = "0.12.0"
+
+[tasks.ci]
+description = "Lint the workflows: every action pinned and allowed, actionlint (with shellcheck on their scripts)"
+run = ["scripts/check-actions.sh", "actionlint"]
