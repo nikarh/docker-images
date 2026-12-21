@@ -2,8 +2,8 @@
 # running entirely as an unprivileged user on a read-only root filesystem.
 FROM python:3.13-slim
 
-ARG BEETS_VERSION=2.14.1
-ARG FILETOTE_VERSION=1.3.7
+ARG BEETS_VERSION=2.15.0
+ARG FILETOTE_VERSION=1.4.0
 
 # ffmpeg: convert plugin and audio checks; fpcalc: acoustic fingerprints (chroma);
 # tini: reaps the background jobs beets plugins start
