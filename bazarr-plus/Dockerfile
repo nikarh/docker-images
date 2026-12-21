@@ -1,16 +1,17 @@
-# Bazarr+ (https://github.com/LavX/bazarr, GPLv3) built from a pinned commit of its
-# development branch, for fixes that are not in a published image yet.
+# Bazarr+ (https://github.com/LavX/bazarr, GPLv3) built from the commit of a release tag.
 #
 # Upstream's Dockerfile expects the frontend to be built beforehand by its CI, and copies
 # everything else from the build context. Here the source is fetched by commit and the
 # frontend is built in its own stage; the stages after that follow upstream's Dockerfile
 # at BAZARR_REF, with `COPY --from=src` in place of copies from the context. When moving
 # BAZARR_REF, diff upstream's Dockerfile between the two commits and carry the changes over.
-ARG BAZARR_REF=03127a8732186efd3c0b63bcf0bff6313fb6822c
-# shown in System Status; upstream's `git describe` on development names an old tag
-ARG BAZARR_VERSION=2.7.2-dev.03127a8
+# v2.8.2
+ARG BAZARR_REF=f753c3e3a77dabed373392ac5489067a0422ec20
+# shown in System Status, and the host version the provider seeds are checked against;
+# upstream stamps the tag without its "v"
+ARG BAZARR_VERSION=2.8.2
 # the commit's date, so a rebuild of the same commit gets the same stamp
-ARG BUILD_DATE=2026-11-19T15:48:16Z
+ARG BUILD_DATE=2026-12-17T12:53:56Z
 ARG ALASS_CLI_VERSION=2.0.0
 ARG CARGO_AUDITABLE_VERSION=0.7.8
 
@@ -41,7 +42,7 @@ RUN corepack enable \
 # =============================================================================
 # Python dependencies
 # =============================================================================
-FROM python:3.14-slim-trixie AS python-builder
+FROM python:3.15-slim-trixie AS python-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -55,9 +56,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=src /src/requirements.txt /src/postgres-requirements.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --prefix=/install --ignore-installed "setuptools>=82.0.1" \
+    pip install --prefix=/install --ignore-installed "setuptools>=82.0.1" --only-binary :all: \
     && pip install --prefix=/install -r requirements.txt -r postgres-requirements.txt \
-    && pip install --prefix=/install --no-deps signalrcore==1.0.2
+    && pip install --prefix=/install --no-deps --only-binary :all: signalrcore==1.0.2
 
 # =============================================================================
 # ALASS CLI
@@ -83,9 +84,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo auditable install alass-cli --version "${ALASS_CLI_VERSION}" --locked
 
 # =============================================================================
-# Provider catalog snapshot, pinned and verified by docker/catalog-pin.lock.json
+# Provider and plugin catalog snapshots, pinned and verified by docker/catalog-pin.lock.json
+# and docker/plugin-catalog-pin.lock.json, with the runtime bundles and shared environments
+# derived from them for the image's architecture
 # =============================================================================
-FROM python:3.14-slim-trixie AS catalog-floor
+FROM python:3.15-slim-trixie AS catalog-floor
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -93,22 +96,38 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install "cryptography>=50.0.2"
+    pip install "cryptography>=50.0.2" --only-binary :all:
 
 COPY --from=src /src/scripts/release/catalog_floor.py /opt/catalog_floor.py
 COPY --from=src /src/bazarr/provider_hub/signing.py /src/bazarr/provider_hub/signing_roots.py /opt/provider_hub/
+COPY --from=src /src/bazarr/provider_hub/__init__.py /src/bazarr/provider_hub/bundle.py /src/bazarr/provider_hub/bundled_wheels.py \
+     /src/bazarr/provider_hub/compatibility.py /src/bazarr/provider_hub/manifest.py /src/bazarr/provider_hub/migration.py /src/bazarr/provider_hub/plugin_manifest.py \
+     /src/bazarr/provider_hub/revocation.py /src/bazarr/provider_hub/seed.py /src/bazarr/provider_hub/service_spec.py /src/bazarr/provider_hub/settings_schema.py \
+     /src/bazarr/provider_hub/venv.py /src/bazarr/provider_hub/versions.py /opt/provider_hub/
+COPY --from=src /src/bazarr/provider_hub/kinds/__init__.py /src/bazarr/provider_hub/kinds/service.py \
+     /src/bazarr/provider_hub/kinds/subtitle_provider.py /src/bazarr/provider_hub/kinds/transcriber.py \
+     /src/bazarr/provider_hub/kinds/translator.py /opt/provider_hub/kinds/
+COPY --from=src /src/bazarr/provider_hub/sdk_dist /opt/provider_hub/sdk_dist
 COPY --from=src /src/docker/catalog-pin.lock.json /opt/catalog-pin.lock.json
+COPY --from=src /src/docker/plugin-catalog-pin.lock.json /opt/plugin-catalog-pin.lock.json
 
 RUN python -I /opt/catalog_floor.py build \
         --lock /opt/catalog-pin.lock.json \
         --signing-dir /opt/provider_hub \
-        --dest /catalog_floor \
+        --dest /app/bazarr/catalog_floor \
+        --runtime-seed \
+        --expect-root-owner \
+    && python -I /opt/catalog_floor.py build \
+        --lock /opt/plugin-catalog-pin.lock.json \
+        --signing-dir /opt/provider_hub \
+        --dest /app/bazarr/plugin_catalog_floor \
+        --runtime-seed \
         --expect-root-owner
 
 # =============================================================================
 # Image
 # =============================================================================
-FROM python:3.14-slim-trixie AS production
+FROM python:3.15-slim-trixie AS production
 
 ARG BAZARR_REF
 ARG BAZARR_VERSION
@@ -133,8 +152,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     postgresql-client \
     unar \
     bash \
-    gosu \
+    util-linux \
     curl \
+    && test -x /usr/bin/setpriv \
     && mkdir -p /config /defaults \
     && groupadd -g 1000 bazarr \
     && useradd -u 1000 -g bazarr -d /config -s /bin/bash bazarr
@@ -142,6 +162,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 COPY --from=python-builder /install /usr/local
 COPY --from=alass-builder /usr/local/cargo/bin/alass-cli /usr/local/bin/alass-cli
 RUN ln -s /usr/local/bin/alass-cli /usr/local/bin/alass
+
+# fail piped RUN checks (such as apt-cache policy | sed) closed on pipe errors
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG TINI_VERSION=0.19.0-3
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -163,16 +186,30 @@ WORKDIR /app/bazarr
 COPY --from=src /src/custom_libs ./custom_libs
 COPY --from=src /src/migrations ./migrations
 
-COPY --from=catalog-floor /catalog_floor ./catalog_floor
-RUN chmod 0555 /app/bazarr/catalog_floor \
+# read-only snapshots: files 0444 (the shared environments' executables 0555), directories 0555
+COPY --from=catalog-floor /app/bazarr/catalog_floor ./catalog_floor
+COPY --from=catalog-floor /app/bazarr/plugin_catalog_floor ./plugin_catalog_floor
+RUN chmod 0555 /app/bazarr/catalog_floor /app/bazarr/plugin_catalog_floor \
     && test -z "$(find /app/bazarr/catalog_floor ! -user root -print -quit)" \
-    && test -z "$(find /app/bazarr/catalog_floor -type f ! -perm 0444 -print -quit)" \
+    && test -z "$(find /app/bazarr/catalog_floor -type f ! -perm 0444 \
+        \( ! -path '/app/bazarr/catalog_floor/runtime/shared_envs/*' -o ! -perm 0555 \) -print -quit)" \
     && test -z "$(find /app/bazarr/catalog_floor -type d ! -perm 0555 -print -quit)" \
     && test -z "$(find /app/bazarr/catalog_floor ! -type f ! -type d -print -quit)" \
-    && test -f /app/bazarr/catalog_floor/catalog.json
+    && test -f /app/bazarr/catalog_floor/catalog.json \
+    && test -z "$(find /app/bazarr/plugin_catalog_floor ! -user root -print -quit)" \
+    && test -z "$(find /app/bazarr/plugin_catalog_floor -type f ! -perm 0444 \
+        \( ! -path '/app/bazarr/plugin_catalog_floor/runtime/shared_envs/*' -o ! -perm 0555 \) -print -quit)" \
+    && test -z "$(find /app/bazarr/plugin_catalog_floor -type d ! -perm 0555 -print -quit)" \
+    && test -z "$(find /app/bazarr/plugin_catalog_floor ! -type f ! -type d -print -quit)" \
+    && test -f /app/bazarr/plugin_catalog_floor/catalog.json
 
 COPY --from=src /src/bazarr.py ./
 COPY --from=src /src/bazarr ./bazarr
+
+# the seeds were built for this interpreter and this host version
+RUN PYTHONPATH=/app/bazarr/bazarr python -B -c \
+    'import sys; from pathlib import Path; from provider_hub.seed import check_image_interpreter; check_image_interpreter(Path("catalog_floor"), sys.argv[1]); check_image_interpreter(Path("plugin_catalog_floor"), sys.argv[1])' \
+    "${BAZARR_VERSION}"
 
 RUN echo "${BAZARR_VERSION}" > /app/bazarr/VERSION \
     && printf 'commit=%s\ndate=%s\n' "${BAZARR_REF}" "${BUILD_DATE}" > /app/bazarr/BUILD
